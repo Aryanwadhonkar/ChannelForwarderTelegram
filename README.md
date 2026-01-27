@@ -43,7 +43,7 @@ By downloading, installing, or using this software, you agree to the following:
 
 2.  **Install dependencies:**
     ```bash
-    pip install pyrogram tgcrypto
+    pip install -r requirements.txt
     ```
 
 3.  **Configuration:**
