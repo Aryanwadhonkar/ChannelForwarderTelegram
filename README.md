@@ -37,8 +37,8 @@ By downloading, installing, or using this software, you agree to the following:
 
 1.  **Clone the repository:**
     ```bash
-    git clone [https://github.com/yourusername/telegram-backup-bot.git](https://github.com/yourusername/telegram-backup-bot.git)
-    cd telegram-backup-bot
+    git clone [https://github.com/Aryanwadhonkar/ChannelForwarderTelegram.git](https://github.com/Aryanwadhonkar/ChannelForwarderTelegram.git)
+    cd ChannelForwarderTelegram
     ```
 
 2.  **Install dependencies:**
