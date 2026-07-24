@@ -261,7 +261,8 @@ async def menu(app, cfg):
         print("3) add destination channel")
         print("4) remove a destination")
         print("5) resolve a channel with no link/username")
-        print("6) quit")
+        print("6) refresh peer cache (fixes 'Peer id invalid' spam)")
+        print("7) quit")
         choice = ask("choice", "1")
 
         if choice == "1":
@@ -304,6 +305,14 @@ async def menu(app, cfg):
                 print(f"resolved: {chat.id} - use option 2 or 3 to assign it")
 
         elif choice == "6":
+            print("refreshing peer cache...")
+            async for _ in app.get_dialogs(limit=500):
+                pass
+            cfg["dialogs_warmed"] = True
+            save_config(cfg)
+            print("done.")
+
+        elif choice == "7":
             sys.exit(0)
 
 
@@ -314,6 +323,20 @@ async def main():
     await app.start()
     me = await app.get_me()
     print(f"logged in as {me.first_name} (@{me.username or 'no username'})")
+
+    # Warms up Pyrogram's local peer cache for every chat this account is in.
+    # Without this, an update from ANY channel you're a member of (not just
+    # the source) can crash the update dispatcher with "Peer id invalid"
+    # before your filters even run, since it has no cached info to resolve
+    # that peer with. This is itself rate-limited by Telegram the same way
+    # get_messages is, so it's slow - only run it once and remember that in
+    # config.json, instead of eating that cost on every restart.
+    if not cfg.get("dialogs_warmed"):
+        print("warming up peer cache (one-time, can take a bit)...")
+        async for _ in app.get_dialogs(limit=500):
+            pass
+        cfg["dialogs_warmed"] = True
+        save_config(cfg)
 
     await menu(app, cfg)
 
@@ -357,4 +380,3 @@ if __name__ == "__main__":
         asyncio.run(main())
     except KeyboardInterrupt:
         print("\nstopped")
-          
