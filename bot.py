@@ -162,6 +162,66 @@ def save_last_copied_id(message_id):
         f.write(str(message_id))
 
 
+def fingerprint(msg):
+    """
+    A rough content signature used to match a copied message in the
+    destination back to its original in the source. Not perfect (two
+    identical text messages would collide), but good enough to find a
+    resume point when local progress tracking has been wiped.
+    """
+    if msg.photo:
+        return ("photo", msg.photo.file_unique_id)
+    if msg.video:
+        return ("video", msg.video.file_unique_id)
+    if msg.document:
+        return ("document", msg.document.file_unique_id)
+    if msg.audio:
+        return ("audio", msg.audio.file_unique_id)
+    if msg.text:
+        return ("text", msg.text)
+    if msg.caption:
+        return ("caption", msg.caption)
+    return None
+
+
+async def recover_progress(app, source_id, dest_id, scan_limit=20000):
+    """
+    Used when backup_status.txt has been lost (e.g. reinstalling Termux).
+    Takes the most recent message already sitting in the destination
+    channel, and searches backward through the source channel's history
+    for a message with matching content, to figure out where to resume.
+    """
+    print("reading last message from destination...")
+    last_dest = None
+    async for m in app.get_chat_history(dest_id, limit=1):
+        last_dest = m
+        break
+
+    if not last_dest:
+        print("destination channel is empty - nothing to match against.")
+        return None
+
+    target = fingerprint(last_dest)
+    if not target:
+        print("couldn't fingerprint that message (unsupported message type).")
+        return None
+
+    print(f"searching source history for a match (up to {scan_limit} messages back)...")
+    checked = 0
+    async for msg in app.get_chat_history(source_id, limit=scan_limit):
+        if fingerprint(msg) == target:
+            print(f"match found - source message {msg.id}")
+            return msg.id
+        checked += 1
+        if checked % 1000 == 0:
+            print(f"...checked {checked} messages, still looking")
+
+    print("no match found in that range. Either the content is further back")
+    print("than scan_limit, or the destination's last message doesn't have a")
+    print("unique-enough fingerprint (e.g. plain text with no distinguishing content).")
+    return None
+
+
 async def safe_copy(app, target_chat, from_chat, message_id):
     try:
         await app.copy_message(chat_id=target_chat, from_chat_id=from_chat, message_id=message_id)
@@ -262,7 +322,8 @@ async def menu(app, cfg):
         print("4) remove a destination")
         print("5) resolve a channel with no link/username")
         print("6) refresh peer cache (fixes 'Peer id invalid' spam)")
-        print("7) quit")
+        print("7) recover progress (no backup_status.txt, e.g. after reinstall)")
+        print("8) quit")
         choice = ask("choice", "1")
 
         if choice == "1":
@@ -313,6 +374,17 @@ async def menu(app, cfg):
             print("done.")
 
         elif choice == "7":
+            if not cfg.get("source") or not cfg.get("destinations"):
+                print("set a source and at least one destination first.")
+                continue
+            dest = cfg["destinations"][0]
+            found_id = await recover_progress(app, cfg["source"], dest)
+            if found_id:
+                if ask(f"Set resume point to message {found_id}? (y/n)", "y").lower().startswith("y"):
+                    save_last_copied_id(found_id)
+                    print("saved. option 1 will now resume from there.")
+
+        elif choice == "8":
             sys.exit(0)
 
 
