@@ -26,6 +26,7 @@ even without a link.
 
 import asyncio
 import json
+import logging
 import os
 import sys
 
@@ -34,6 +35,13 @@ try:
 except ImportError:
     print("Missing dependency. Run: pip install pyrogram tgcrypto")
     sys.exit(1)
+
+# Pyrogram logs its own internal chatter (like the "Waiting for X seconds
+# before continuing" throttle notices) at INFO level. Not errors, just
+# noisy for production - bump it to WARNING so only real problems from
+# Pyrogram itself show up. Our own progress messages are plain print()
+# calls and aren't affected by this.
+logging.getLogger("pyrogram").setLevel(logging.WARNING)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
@@ -396,55 +404,79 @@ async def main():
     me = await app.get_me()
     print(f"logged in as {me.first_name} (@{me.username or 'no username'})")
 
-    # Warms up Pyrogram's local peer cache for every chat this account is in.
-    # Without this, an update from ANY channel you're a member of (not just
-    # the source) can crash the update dispatcher with "Peer id invalid"
-    # before your filters even run, since it has no cached info to resolve
-    # that peer with. This is itself rate-limited by Telegram the same way
-    # get_messages is, so it's slow - only run it once and remember that in
-    # config.json, instead of eating that cost on every restart.
-    if not cfg.get("dialogs_warmed"):
-        print("warming up peer cache (one-time, can take a bit)...")
-        async for _ in app.get_dialogs(limit=500):
-            pass
-        cfg["dialogs_warmed"] = True
-        save_config(cfg)
+    # Pyrogram fires background tasks to dispatch incoming updates for every
+    # chat this account is in, not just source/destination. If an update
+    # arrives for some other chat whose peer isn't cached, that background
+    # task raises "Peer id invalid" with nobody around to catch it - which
+    # is what produces the "Task exception was never retrieved" tracebacks.
+    # It's harmless (doesn't touch source/destination or the backup at all),
+    # but it's not something worth clean logs tolerating in production, so
+    # this filters that specific, known case out while still surfacing any
+    # other unexpected error the normal way.
+    def quiet_known_noise(loop, context):
+        exc = context.get("exception")
+        if isinstance(exc, ValueError) and "Peer id invalid" in str(exc):
+            return
+        loop.default_exception_handler(context)
 
-    await menu(app, cfg)
+    asyncio.get_running_loop().set_exception_handler(quiet_known_noise)
 
-    source = cfg["source"]
-    dests = cfg["destinations"]
+    try:
+        # Warms up Pyrogram's local peer cache for every chat this account is
+        # in. Without this, an update from ANY channel you're a member of
+        # (not just the source) can crash the update dispatcher with "Peer
+        # id invalid" before your filters even run, since it has no cached
+        # info to resolve that peer with. This is itself rate-limited by
+        # Telegram the same way get_messages is, so it's slow - only run it
+        # once and remember that in config.json, instead of eating that
+        # cost on every restart.
+        if not cfg.get("dialogs_warmed"):
+            print("warming up peer cache (one-time, can take a bit)...")
+            async for _ in app.get_dialogs(limit=500):
+                pass
+            cfg["dialogs_warmed"] = True
+            save_config(cfg)
 
-    if not await try_resolve(app, source):
-        print("can't access the saved source channel anymore - reconfigure it (option 2).")
+        await menu(app, cfg)
+
+        source = cfg["source"]
+        dests = cfg["destinations"]
+
+        if not await try_resolve(app, source):
+            print("can't access the saved source channel anymore - reconfigure it (option 2).")
+            return
+
+        handled_groups = set()
+
+        async def expire(group_id, delay=60):
+            await asyncio.sleep(delay)
+            handled_groups.discard(group_id)
+
+        @app.on_message(filters.chat(source) & ~filters.service)
+        async def on_new_message(client, message):
+            if message.media_group_id:
+                if message.media_group_id in handled_groups:
+                    return
+                handled_groups.add(message.media_group_id)
+                await asyncio.sleep(1.5)  # let the rest of the album arrive
+                await asyncio.gather(*[safe_copy_group(app, d, source, message.id) for d in dests])
+                save_last_copied_id(message.id)
+                asyncio.create_task(expire(message.media_group_id))
+            else:
+                await asyncio.gather(*[safe_copy(app, d, source, message.id) for d in dests])
+                save_last_copied_id(message.id)
+
+        await run_backup(app, source, dests)
+
+        print("listening for new messages, ctrl+c to stop")
+        await idle()
+    finally:
+        # Runs even on Ctrl+C or an unexpected error - this is what flushes
+        # newly resolved peers (like a destination you just added) to the
+        # session file. Skipping this is what caused a freshly added peer
+        # to vanish the moment the process was interrupted before reaching
+        # this line normally.
         await app.stop()
-        return
-
-    handled_groups = set()
-
-    async def expire(group_id, delay=60):
-        await asyncio.sleep(delay)
-        handled_groups.discard(group_id)
-
-    @app.on_message(filters.chat(source) & ~filters.service)
-    async def on_new_message(client, message):
-        if message.media_group_id:
-            if message.media_group_id in handled_groups:
-                return
-            handled_groups.add(message.media_group_id)
-            await asyncio.sleep(1.5)  # let the rest of the album arrive
-            await asyncio.gather(*[safe_copy_group(app, d, source, message.id) for d in dests])
-            save_last_copied_id(message.id)
-            asyncio.create_task(expire(message.media_group_id))
-        else:
-            await asyncio.gather(*[safe_copy(app, d, source, message.id) for d in dests])
-            save_last_copied_id(message.id)
-
-    await run_backup(app, source, dests)
-
-    print("listening for new messages, ctrl+c to stop")
-    await idle()
-    await app.stop()
 
 
 if __name__ == "__main__":
